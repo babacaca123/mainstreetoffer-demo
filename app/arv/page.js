@@ -109,14 +109,11 @@ function ArvTool() {
   let soldComps = [];
   let activeListings = [];
   let math = null;
-  let rentcastArv = null;
   const sold = data?.sold;
   const listingsMeta = data?.listings;
   const soldFilter = sold?.filter || { total: 0, droppedMissing: 0, droppedBedBath: 0 };
 
   if (data) {
-    rentcastArv = data.avm?.price ?? null;
-
     const withPpsf = (c) => ({
       ...c,
       ppsf:
@@ -150,16 +147,9 @@ function ArvTool() {
   const radiusWarning =
     (sold?.radius ?? 0) > 5 || (listingsMeta?.radius ?? 0) > 5;
 
-  // RentCast sanity check: flag its estimate when it lands more than 40%
-  // above or below the comp-based number.
-  const rentcastUnreliable =
-    math != null &&
-    rentcastArv != null &&
-    Math.abs(rentcastArv - math.compBasedArv) / math.compBasedArv > 0.4;
-
   const maoHref =
-    rehab != null && rentcastArv != null
-      ? `/mao?rehab=${encodeURIComponent(rehab)}&arv=${Math.round(rentcastArv)}`
+    rehab != null && math != null
+      ? `/mao?rehab=${encodeURIComponent(rehab)}&arv=${Math.round(math.compBasedArv)}`
       : null;
 
   return (
@@ -258,35 +248,14 @@ function ArvTool() {
                   Comp-Based ARV · {fmtMoney(math.avgPpsf)}/sqft ×{" "}
                   {fmtNum(math.subjectSqft)} sqft
                 </p>
-                <p className="muted">
-                  RentCast automated estimate: {fmtMoney(rentcastArv)} (range{" "}
-                  {fmtMoney(data.avm?.priceRangeLow)} –{" "}
-                  {fmtMoney(data.avm?.priceRangeHigh)})
-                </p>
               </>
             ) : (
-              <>
-                <div
-                  className="big"
-                  style={{ fontSize: "1.5rem", fontWeight: 700 }}
-                >
-                  {fmtMoney(rentcastArv)}
-                </div>
-                <p className="muted">
-                  RentCast automated estimate (no valid comps available for a
-                  comp-based figure) · Range: {fmtMoney(data.avm?.priceRangeLow)}{" "}
-                  – {fmtMoney(data.avm?.priceRangeHigh)}
-                </p>
-              </>
+              <p className="muted">
+                Not enough valid comp data to compute a Comp-Based ARV for
+                this address.
+              </p>
             )}
           </div>
-
-          {rentcastUnreliable && (
-            <div className="warning">
-              ⚠️ RentCast&apos;s automated estimate may be unreliable for this
-              address.
-            </div>
-          )}
 
           {radiusWarning && (
             <div className="warning">
@@ -365,16 +334,6 @@ function ArvTool() {
                   (subject) ={" "}
                   <strong>{fmtMoney(math.compBasedArv)}</strong>
                 </p>
-                <div className="arv-compare">
-                  <div className="card">
-                    <div className="muted">Comp-Based ARV</div>
-                    <div className="big">{fmtMoney(math.compBasedArv)}</div>
-                  </div>
-                  <div className="card">
-                    <div className="muted">RentCast Estimate</div>
-                    <div className="big">{fmtMoney(rentcastArv)}</div>
-                  </div>
-                </div>
               </div>
             </>
           )}
@@ -382,8 +341,8 @@ function ArvTool() {
           {maoHref && (
             <div className="rehab-banner">
               <div>
-                Rehab: <strong>{fmtMoney(rehab)}</strong> · ARV (RentCast):{" "}
-                <strong>{fmtMoney(rentcastArv)}</strong>
+                Rehab: <strong>{fmtMoney(rehab)}</strong> · ARV (Comp-Based):{" "}
+                <strong>{fmtMoney(math.compBasedArv)}</strong>
               </div>
               <a className="button" href={maoHref}>
                 Continue to MAO →
