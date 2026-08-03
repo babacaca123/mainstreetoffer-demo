@@ -94,12 +94,28 @@ function ArvTool() {
       if (form.bedrooms) params.set("bedrooms", form.bedrooms);
       if (form.bathrooms) params.set("bathrooms", form.bathrooms);
 
-      const res = await fetch(`/api/arv?${params}`);
-      const json = await res.json();
+      const res = await fetch(`/api/arv?${params}`, {
+        signal: AbortSignal.timeout(60000),
+      });
+      // A gateway timeout or crash returns HTML, not JSON — parse defensively
+      // so the user sees a real message instead of a silent failure.
+      const text = await res.text();
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error(
+          `Server returned an unexpected response (${res.status}). ${text.slice(0, 120)}`
+        );
+      }
       if (!res.ok) throw new Error(json.error || `Request failed (${res.status})`);
       setData(json);
     } catch (err) {
-      setError(err.message);
+      setError(
+        err.name === "TimeoutError" || err.name === "AbortError"
+          ? "Lookup timed out after 60s. RentCast may be slow or unreachable — try again."
+          : err.message
+      );
     } finally {
       setLoading(false);
     }

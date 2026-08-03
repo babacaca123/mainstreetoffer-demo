@@ -22,11 +22,26 @@ function byDistance(a, b) {
   return a.distance - b.distance;
 }
 
+// No upstream call may hang the route indefinitely — without this a stalled
+// RentCast connection leaves the client spinning forever.
+const RC_TIMEOUT_MS = 15000;
+
 async function rcFetch(path, params, headers) {
-  const res = await fetch(`${RENTCAST_BASE}${path}?${params}`, {
-    headers,
-    cache: "no-store",
-  });
+  let res;
+  try {
+    res = await fetch(`${RENTCAST_BASE}${path}?${params}`, {
+      headers,
+      cache: "no-store",
+      signal: AbortSignal.timeout(RC_TIMEOUT_MS),
+    });
+  } catch (err) {
+    if (err.name === "TimeoutError" || err.name === "AbortError") {
+      throw new Error(
+        `RentCast ${path} request timed out after ${RC_TIMEOUT_MS / 1000}s.`
+      );
+    }
+    throw err;
+  }
   if (!res.ok) {
     const body = await res.text();
     throw new Error(`RentCast ${path} request failed (${res.status}): ${body}`);
@@ -118,8 +133,15 @@ export async function GET(request) {
       avmValidCount: avmComps.length,
     };
 
+    // /properties has no "subject" — squareFootage there filters the returned
+    // comps, and an exact value matches almost nothing (and takes ~10s per
+    // call). Size-match comps with a ±25% band instead; the subject's own
+    // sqft in the math always comes from the user's entry, not public records.
+    const sqftNum = Number(squareFootage);
+    const sqftBand = `${Math.round(sqftNum * 0.75)}:${Math.round(sqftNum * 1.25)}`;
+
     // --- Sold comps, attempt 2: /properties fallback with radius step-up ---
-    if (avmComps.length < 5) {
+    const findSoldFallback = async () => {
       let best = [];
       let bestRadius = null;
       for (const radius of RADIUS_STEPS) {
@@ -129,7 +151,7 @@ export async function GET(request) {
           saleDateRange: "365",
           limit: "25",
           radius: String(radius),
-          squareFootage,
+          squareFootage: sqftBand,
         });
         setBedBathRange(p);
         const records = await rcFetch("/properties", p, headers);
@@ -162,43 +184,58 @@ export async function GET(request) {
         }
         if (best.length >= 5) break;
       }
-      // Only replace the AVM comps if the fallback actually did better.
-      if (best.length > avmComps.length) {
-        sold.comps = best;
-        sold.source = "properties";
-        sold.radius = bestRadius;
-      }
-    }
+      return { best, bestRadius };
+    };
 
     // --- Active listings with the same radius step-up ---
-    let listingsBest = [];
-    let listingsRadius = RADIUS_STEPS[0];
-    for (const radius of RADIUS_STEPS) {
-      const p = new URLSearchParams({
-        address: address.trim(),
-        radius: String(radius),
-        status: "Active",
-        limit: "5",
-        propertyType,
-      });
-      setBedBathRange(p);
-      const results = await rcFetch("/listings/sale", p, headers);
-      const valid = (Array.isArray(results) ? results : [])
-        .filter((l) => l.price > 0 && l.squareFootage > 0)
-        .map((l) => ({
-          ...l,
-          distance:
-            l.distance ??
-            milesBetween(subjectLat, subjectLon, l.latitude, l.longitude),
-        }))
-        .sort(byDistance)
-        .slice(0, 5);
-      if (valid.length > listingsBest.length) {
-        listingsBest = valid;
-        listingsRadius = radius;
+    const findActiveListings = async () => {
+      let best = [];
+      let bestRadius = RADIUS_STEPS[0];
+      for (const radius of RADIUS_STEPS) {
+        const p = new URLSearchParams({
+          address: address.trim(),
+          radius: String(radius),
+          status: "Active",
+          limit: "5",
+          propertyType,
+        });
+        setBedBathRange(p);
+        const results = await rcFetch("/listings/sale", p, headers);
+        const valid = (Array.isArray(results) ? results : [])
+          .filter((l) => l.price > 0 && l.squareFootage > 0)
+          .map((l) => ({
+            ...l,
+            distance:
+              l.distance ??
+              milesBetween(subjectLat, subjectLon, l.latitude, l.longitude),
+          }))
+          .sort(byDistance)
+          .slice(0, 5);
+        if (valid.length > best.length) {
+          best = valid;
+          bestRadius = radius;
+        }
+        if (best.length >= 5) break;
       }
-      if (listingsBest.length >= 5) break;
+      return { best, bestRadius };
+    };
+
+    // The two searches are independent — run them concurrently so a slow
+    // radius step-up in one doesn't stack onto the other.
+    const [soldFallback, listings] = await Promise.all([
+      avmComps.length < 5 ? findSoldFallback() : Promise.resolve(null),
+      findActiveListings(),
+    ]);
+
+    // Only replace the AVM comps if the fallback actually did better.
+    if (soldFallback && soldFallback.best.length > avmComps.length) {
+      sold.comps = soldFallback.best;
+      sold.source = "properties";
+      sold.radius = soldFallback.bestRadius;
     }
+
+    const listingsBest = listings.best;
+    const listingsRadius = listings.bestRadius;
 
     return Response.json({
       avm,
