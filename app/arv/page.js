@@ -3,6 +3,14 @@
 import { Suspense, useState } from "react";
 import { useSearchParams } from "next/navigation";
 
+const PROPERTY_TYPES = [
+  "Single Family",
+  "Condo",
+  "Townhouse",
+  "Multi-Family",
+  "Manufactured",
+];
+
 function fmtMoney(n) {
   if (n == null || isNaN(n)) return "—";
   return n.toLocaleString("en-US", {
@@ -15,21 +23,6 @@ function fmtMoney(n) {
 function fmtNum(n) {
   if (n == null || isNaN(n)) return "—";
   return n.toLocaleString("en-US");
-}
-
-// Distance in miles between two lat/lon points (haversine). The AVM
-// comparables include a distance field, but active listings don't, so we
-// compute it from the subject property's coordinates.
-function milesBetween(lat1, lon1, lat2, lon2) {
-  if ([lat1, lon1, lat2, lon2].some((v) => v == null || isNaN(v))) return null;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const R = 3958.8;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
 function CompTable({ rows }) {
@@ -74,6 +67,7 @@ function ArvTool() {
     bedrooms: "",
     bathrooms: "",
     squareFootage: "",
+    propertyType: "Single Family",
   });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
@@ -88,7 +82,10 @@ function ArvTool() {
     setError(null);
     setData(null);
     try {
-      const params = new URLSearchParams({ address: form.address });
+      const params = new URLSearchParams({
+        address: form.address,
+        propertyType: form.propertyType,
+      });
       if (form.bedrooms) params.set("bedrooms", form.bedrooms);
       if (form.bathrooms) params.set("bathrooms", form.bathrooms);
       if (form.squareFootage) params.set("squareFootage", form.squareFootage);
@@ -104,24 +101,17 @@ function ArvTool() {
     }
   }
 
-  // ---- Derived results ----
+  // ---- Derived results (filtering happens server-side in /api/arv) ----
   let soldComps = [];
   let activeListings = [];
   let math = null;
   let rentcastArv = null;
-  let soldFilter = { total: 0, droppedMissing: 0, droppedBedBath: 0 };
+  const sold = data?.sold;
+  const listingsMeta = data?.listings;
+  const soldFilter = sold?.filter || { total: 0, droppedMissing: 0, droppedBedBath: 0 };
 
   if (data) {
-    const { avm, listings } = data;
-    rentcastArv = avm?.price ?? null;
-    const subject = avm?.subjectProperty || {};
-
-    const subjectBeds = form.bedrooms
-      ? Number(form.bedrooms)
-      : subject.bedrooms ?? null;
-    const subjectBaths = form.bathrooms
-      ? Number(form.bathrooms)
-      : subject.bathrooms ?? null;
+    rentcastArv = data.avm?.price ?? null;
 
     const withPpsf = (c) => ({
       ...c,
@@ -129,39 +119,8 @@ function ArvTool() {
         c.price > 0 && c.squareFootage > 0 ? c.price / c.squareFootage : null,
     });
 
-    // Filter sold comps: drop any with missing beds/baths/sqft, and any
-    // outside ±1 of the subject's bed/bath count.
-    const rawComps = avm?.comparables || [];
-    soldFilter.total = rawComps.length;
-    soldComps = rawComps
-      .filter((c) => {
-        if (c.bedrooms == null || c.bathrooms == null || c.squareFootage == null) {
-          soldFilter.droppedMissing++;
-          return false;
-        }
-        if (
-          (subjectBeds != null && Math.abs(c.bedrooms - subjectBeds) > 1) ||
-          (subjectBaths != null && Math.abs(c.bathrooms - subjectBaths) > 1)
-        ) {
-          soldFilter.droppedBedBath++;
-          return false;
-        }
-        return true;
-      })
-      .map(withPpsf);
-    activeListings = (listings || []).map((l) =>
-      withPpsf({
-        ...l,
-        distance:
-          l.distance ??
-          milesBetween(
-            subject.latitude ?? avm?.latitude,
-            subject.longitude ?? avm?.longitude,
-            l.latitude,
-            l.longitude
-          ),
-      })
-    );
+    soldComps = (sold?.comps || []).map(withPpsf);
+    activeListings = (listingsMeta?.results || []).map(withPpsf);
 
     // Comp-based ARV: average $/sqft across the comps that survived
     // filtering (sold + active), times the subject's square footage. Comps
@@ -170,7 +129,7 @@ function ArvTool() {
     const ppsfValues = allComps.map((c) => c.ppsf).filter((v) => v != null);
     const subjectSqft = form.squareFootage
       ? Number(form.squareFootage)
-      : subject.squareFootage ?? null;
+      : data.avm?.subjectProperty?.squareFootage ?? null;
 
     if (ppsfValues.length && subjectSqft) {
       const avgPpsf = ppsfValues.reduce((a, b) => a + b, 0) / ppsfValues.length;
@@ -183,6 +142,9 @@ function ArvTool() {
       };
     }
   }
+
+  const radiusWarning =
+    (sold?.radius ?? 0) > 5 || (listingsMeta?.radius ?? 0) > 5;
 
   const maoHref =
     rehab != null && rentcastArv != null
@@ -249,6 +211,16 @@ function ArvTool() {
             />
           </label>
         </div>
+        <label>
+          Property type
+          <select name="propertyType" value={form.propertyType} onChange={onChange}>
+            {PROPERTY_TYPES.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+        </label>
         <div>
           <button type="submit" disabled={loading}>
             {loading ? "Looking up…" : "Get ARV"}
@@ -276,25 +248,53 @@ function ArvTool() {
             </p>
           </div>
 
+          {radiusWarning && (
+            <div className="warning">
+              ⚠️ Limited comparable data near this property — ARV may be less
+              reliable.
+            </div>
+          )}
+
           <h2>
             Sold Comps ({soldComps.length})
+            {sold?.source === "properties" && sold?.radius != null && (
+              <span className="muted"> — found within {sold.radius} mi radius</span>
+            )}
             {soldComps.length < 5 && (
               <span className="muted"> (fewer than 5 valid comps found)</span>
             )}
           </h2>
-          {(soldFilter.droppedMissing > 0 || soldFilter.droppedBedBath > 0) && (
+          {sold?.source === "properties" && (
             <p className="muted">
-              Filtered out {soldFilter.droppedMissing + soldFilter.droppedBedBath}{" "}
-              of {soldFilter.total} comps returned by RentCast
-              {soldFilter.droppedMissing > 0 &&
-                ` · ${soldFilter.droppedMissing} missing beds/baths/sqft`}
-              {soldFilter.droppedBedBath > 0 &&
-                ` · ${soldFilter.droppedBedBath} outside ±1 bed/bath of subject`}
+              RentCast AVM returned only {sold.avmValidCount} valid comp
+              {sold.avmValidCount === 1 ? "" : "s"} after filtering — fell back
+              to public sold records (last 365 days, {form.propertyType},
+              ±1 bed/bath, 5 closest).
             </p>
           )}
+          {sold?.source === "avm" &&
+            (soldFilter.droppedMissing > 0 || soldFilter.droppedBedBath > 0) && (
+              <p className="muted">
+                Filtered out{" "}
+                {soldFilter.droppedMissing + soldFilter.droppedBedBath} of{" "}
+                {soldFilter.total} comps returned by RentCast
+                {soldFilter.droppedMissing > 0 &&
+                  ` · ${soldFilter.droppedMissing} missing beds/baths/sqft`}
+                {soldFilter.droppedBedBath > 0 &&
+                  ` · ${soldFilter.droppedBedBath} outside ±1 bed/bath of subject`}
+              </p>
+            )}
           <CompTable rows={soldComps} />
 
-          <h2>Active Listings ({activeListings.length})</h2>
+          <h2>
+            Active Listings ({activeListings.length})
+            {listingsMeta?.radius != null && (
+              <span className="muted">
+                {" "}
+                — found within {listingsMeta.radius} mi radius
+              </span>
+            )}
+          </h2>
           <CompTable rows={activeListings} />
 
           {math && (
@@ -303,10 +303,15 @@ function ArvTool() {
               <div className="card">
                 <p className="muted">
                   Using {math.usedCount} of {math.compCount} comps shown above (
-                  {soldComps.length} sold + {activeListings.length} active)
+                  {soldComps.length} sold
+                  {sold?.source === "properties"
+                    ? " from public records"
+                    : ""}{" "}
+                  + {activeListings.length} active)
                   {math.compCount - math.usedCount > 0 &&
                     ` · ${math.compCount - math.usedCount} skipped for missing price or sqft`}
-                  {soldFilter.droppedMissing + soldFilter.droppedBedBath > 0 &&
+                  {sold?.source === "avm" &&
+                    soldFilter.droppedMissing + soldFilter.droppedBedBath > 0 &&
                     ` · ${
                       soldFilter.droppedMissing + soldFilter.droppedBedBath
                     } sold comps were already excluded by the filter above`}

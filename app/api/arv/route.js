@@ -1,4 +1,38 @@
 const RENTCAST_BASE = "https://api.rentcast.io/v1";
+const RADIUS_STEPS = [2, 5, 10, 15];
+
+// Distance in miles between two lat/lon points (haversine). AVM comparables
+// include a distance field, but /properties records and /listings/sale
+// results don't, so we compute it from the subject's coordinates.
+function milesBetween(lat1, lon1, lat2, lon2) {
+  if ([lat1, lon1, lat2, lon2].some((v) => v == null || isNaN(v))) return null;
+  const toRad = (d) => (d * Math.PI) / 180;
+  const R = 3958.8;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lon2 - lon1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+function byDistance(a, b) {
+  if (a.distance == null) return 1;
+  if (b.distance == null) return -1;
+  return a.distance - b.distance;
+}
+
+async function rcFetch(path, params, headers) {
+  const res = await fetch(`${RENTCAST_BASE}${path}?${params}`, {
+    headers,
+    cache: "no-store",
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`RentCast ${path} request failed (${res.status}): ${body}`);
+  }
+  return res.json();
+}
 
 export async function GET(request) {
   const apiKey = process.env.RENTCAST_API_KEY;
@@ -18,69 +52,151 @@ export async function GET(request) {
   const bedrooms = searchParams.get("bedrooms");
   const bathrooms = searchParams.get("bathrooms");
   const squareFootage = searchParams.get("squareFootage");
-
-  const avmParams = new URLSearchParams({ address: address.trim(), compCount: "5" });
-  if (bedrooms) avmParams.set("bedrooms", bedrooms);
-  if (bathrooms) avmParams.set("bathrooms", bathrooms);
-  if (squareFootage) avmParams.set("squareFootage", squareFootage);
+  const propertyType = searchParams.get("propertyType") || "Single Family";
 
   const headers = { "X-Api-Key": apiKey, Accept: "application/json" };
 
   try {
-    // AVM first: the listings call needs the subject's bed/bath count, which
-    // comes from this response when the user didn't enter them.
-    const avmRes = await fetch(`${RENTCAST_BASE}/avm/value?${avmParams}`, {
-      headers,
-      cache: "no-store",
+    // AVM first: everything downstream needs the subject's bed/bath/coords.
+    const avmParams = new URLSearchParams({ address: address.trim(), compCount: "5" });
+    if (bedrooms) avmParams.set("bedrooms", bedrooms);
+    if (bathrooms) avmParams.set("bathrooms", bathrooms);
+    if (squareFootage) avmParams.set("squareFootage", squareFootage);
+    const avm = await rcFetch("/avm/value", avmParams, headers);
+
+    const subject = avm?.subjectProperty || {};
+    const subjectBeds = bedrooms ? Number(bedrooms) : subject.bedrooms ?? null;
+    const subjectBaths = bathrooms ? Number(bathrooms) : subject.bathrooms ?? null;
+    const subjectLat = subject.latitude ?? avm?.latitude ?? null;
+    const subjectLon = subject.longitude ?? avm?.longitude ?? null;
+
+    const setBedBathRange = (params) => {
+      if (subjectBeds != null && !isNaN(subjectBeds)) {
+        params.set("bedrooms", `${subjectBeds - 1}:${subjectBeds + 1}`);
+      }
+      if (subjectBaths != null && !isNaN(subjectBaths)) {
+        params.set("bathrooms", `${subjectBaths - 1}:${subjectBaths + 1}`);
+      }
+    };
+
+    // --- Sold comps, attempt 1: AVM comparables + bed/bath/sqft filter ---
+    const filter = { total: 0, droppedMissing: 0, droppedBedBath: 0 };
+    const rawComps = avm?.comparables || [];
+    filter.total = rawComps.length;
+    const avmComps = rawComps.filter((c) => {
+      if (c.bedrooms == null || c.bathrooms == null || c.squareFootage == null) {
+        filter.droppedMissing++;
+        return false;
+      }
+      if (
+        (subjectBeds != null && Math.abs(c.bedrooms - subjectBeds) > 1) ||
+        (subjectBaths != null && Math.abs(c.bathrooms - subjectBaths) > 1)
+      ) {
+        filter.droppedBedBath++;
+        return false;
+      }
+      return true;
     });
-    if (!avmRes.ok) {
-      const body = await avmRes.text();
-      return Response.json(
-        { error: `RentCast AVM request failed (${avmRes.status}): ${body}` },
-        { status: 502 }
-      );
+
+    const sold = {
+      comps: avmComps,
+      source: "avm",
+      radius: null,
+      filter,
+      avmValidCount: avmComps.length,
+    };
+
+    // --- Sold comps, attempt 2: /properties fallback with radius step-up ---
+    if (avmComps.length < 5) {
+      let best = [];
+      let bestRadius = null;
+      for (const radius of RADIUS_STEPS) {
+        const p = new URLSearchParams({
+          address: address.trim(),
+          propertyType,
+          saleDateRange: "365",
+          limit: "25",
+          radius: String(radius),
+        });
+        setBedBathRange(p);
+        const records = await rcFetch("/properties", p, headers);
+        const valid = (Array.isArray(records) ? records : [])
+          .filter(
+            (r) =>
+              r.bedrooms != null &&
+              r.bathrooms != null &&
+              r.squareFootage != null &&
+              r.lastSalePrice > 0 &&
+              r.formattedAddress !== subject.formattedAddress
+          )
+          .map((r) => ({
+            id: r.id,
+            formattedAddress: r.formattedAddress,
+            price: r.lastSalePrice,
+            saleDate: r.lastSaleDate,
+            bedrooms: r.bedrooms,
+            bathrooms: r.bathrooms,
+            squareFootage: r.squareFootage,
+            distance:
+              r.distance ??
+              milesBetween(subjectLat, subjectLon, r.latitude, r.longitude),
+          }))
+          .sort(byDistance)
+          .slice(0, 5);
+        if (valid.length > best.length) {
+          best = valid;
+          bestRadius = radius;
+        }
+        if (best.length >= 5) break;
+      }
+      // Only replace the AVM comps if the fallback actually did better.
+      if (best.length > avmComps.length) {
+        sold.comps = best;
+        sold.source = "properties";
+        sold.radius = bestRadius;
+      }
     }
-    const avm = await avmRes.json();
 
-    const subjectBeds = bedrooms
-      ? Number(bedrooms)
-      : avm?.subjectProperty?.bedrooms ?? null;
-    const subjectBaths = bathrooms
-      ? Number(bathrooms)
-      : avm?.subjectProperty?.bathrooms ?? null;
+    // --- Active listings with the same radius step-up ---
+    let listingsBest = [];
+    let listingsRadius = RADIUS_STEPS[0];
+    for (const radius of RADIUS_STEPS) {
+      const p = new URLSearchParams({
+        address: address.trim(),
+        radius: String(radius),
+        status: "Active",
+        limit: "5",
+        propertyType,
+      });
+      setBedBathRange(p);
+      const results = await rcFetch("/listings/sale", p, headers);
+      const valid = (Array.isArray(results) ? results : [])
+        .filter((l) => l.price > 0 && l.squareFootage > 0)
+        .map((l) => ({
+          ...l,
+          distance:
+            l.distance ??
+            milesBetween(subjectLat, subjectLon, l.latitude, l.longitude),
+        }))
+        .sort(byDistance)
+        .slice(0, 5);
+      if (valid.length > listingsBest.length) {
+        listingsBest = valid;
+        listingsRadius = radius;
+      }
+      if (listingsBest.length >= 5) break;
+    }
 
-    const listingParams = new URLSearchParams({
-      address: address.trim(),
-      radius: "2",
-      status: "Active",
-      limit: "5",
-      propertyType: "Single Family",
+    return Response.json({
+      avm,
+      sold,
+      listings: { results: listingsBest, radius: listingsRadius },
     });
-    if (subjectBeds != null && !isNaN(subjectBeds)) {
-      listingParams.set("bedrooms", `${subjectBeds - 1}:${subjectBeds + 1}`);
-    }
-    if (subjectBaths != null && !isNaN(subjectBaths)) {
-      listingParams.set("bathrooms", `${subjectBaths - 1}:${subjectBaths + 1}`);
-    }
-
-    const listingsRes = await fetch(
-      `${RENTCAST_BASE}/listings/sale?${listingParams}`,
-      { headers, cache: "no-store" }
-    );
-    if (!listingsRes.ok) {
-      const body = await listingsRes.text();
-      return Response.json(
-        { error: `RentCast listings request failed (${listingsRes.status}): ${body}` },
-        { status: 502 }
-      );
-    }
-    const listings = await listingsRes.json();
-
-    return Response.json({ avm, listings: Array.isArray(listings) ? listings : [] });
   } catch (err) {
+    const isRentcast = err.message.startsWith("RentCast");
     return Response.json(
-      { error: `Lookup failed: ${err.message}` },
-      { status: 500 }
+      { error: isRentcast ? err.message : `Lookup failed: ${err.message}` },
+      { status: isRentcast ? 502 : 500 }
     );
   }
 }
