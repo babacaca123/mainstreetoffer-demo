@@ -78,6 +78,10 @@ function ArvTool() {
 
   async function onSubmit(e) {
     e.preventDefault();
+    if (!(Number(form.squareFootage) > 0)) {
+      setError("Square footage is required and must be greater than 0.");
+      return;
+    }
     setLoading(true);
     setError(null);
     setData(null);
@@ -85,10 +89,10 @@ function ArvTool() {
       const params = new URLSearchParams({
         address: form.address,
         propertyType: form.propertyType,
+        squareFootage: form.squareFootage,
       });
       if (form.bedrooms) params.set("bedrooms", form.bedrooms);
       if (form.bathrooms) params.set("bathrooms", form.bathrooms);
-      if (form.squareFootage) params.set("squareFootage", form.squareFootage);
 
       const res = await fetch(`/api/arv?${params}`);
       const json = await res.json();
@@ -146,6 +150,13 @@ function ArvTool() {
   const radiusWarning =
     (sold?.radius ?? 0) > 5 || (listingsMeta?.radius ?? 0) > 5;
 
+  // RentCast sanity check: flag its estimate when it lands more than 40%
+  // above or below the comp-based number.
+  const rentcastUnreliable =
+    math != null &&
+    rentcastArv != null &&
+    Math.abs(rentcastArv - math.compBasedArv) / math.compBasedArv > 0.4;
+
   const maoHref =
     rehab != null && rentcastArv != null
       ? `/mao?rehab=${encodeURIComponent(rehab)}&arv=${Math.round(rentcastArv)}`
@@ -200,11 +211,12 @@ function ArvTool() {
             />
           </label>
           <label>
-            Square footage (optional)
+            Square footage
             <input
               name="squareFootage"
               type="number"
-              min="0"
+              required
+              min="1"
               step="1"
               value={form.squareFootage}
               onChange={onChange}
@@ -232,21 +244,49 @@ function ArvTool() {
 
       {data && (
         <>
-          <h2>RentCast ARV Estimate</h2>
+          <h2>ARV Estimate</h2>
           <div className="card">
-            <div className="big" style={{ fontSize: "1.5rem", fontWeight: 700 }}>
-              {fmtMoney(rentcastArv)}
-            </div>
-            <p className="muted">
-              Range: {fmtMoney(data.avm?.priceRangeLow)} –{" "}
-              {fmtMoney(data.avm?.priceRangeHigh)}
-              {data.avm?.subjectProperty?.squareFootage
-                ? ` · Subject sqft: ${fmtNum(
-                    data.avm.subjectProperty.squareFootage
-                  )}`
-                : ""}
-            </p>
+            {math ? (
+              <>
+                <div
+                  className="big"
+                  style={{ fontSize: "1.75rem", fontWeight: 700 }}
+                >
+                  {fmtMoney(math.compBasedArv)}
+                </div>
+                <p className="muted">
+                  Comp-Based ARV · {fmtMoney(math.avgPpsf)}/sqft ×{" "}
+                  {fmtNum(math.subjectSqft)} sqft
+                </p>
+                <p className="muted">
+                  RentCast automated estimate: {fmtMoney(rentcastArv)} (range{" "}
+                  {fmtMoney(data.avm?.priceRangeLow)} –{" "}
+                  {fmtMoney(data.avm?.priceRangeHigh)})
+                </p>
+              </>
+            ) : (
+              <>
+                <div
+                  className="big"
+                  style={{ fontSize: "1.5rem", fontWeight: 700 }}
+                >
+                  {fmtMoney(rentcastArv)}
+                </div>
+                <p className="muted">
+                  RentCast automated estimate (no valid comps available for a
+                  comp-based figure) · Range: {fmtMoney(data.avm?.priceRangeLow)}{" "}
+                  – {fmtMoney(data.avm?.priceRangeHigh)}
+                </p>
+              </>
+            )}
           </div>
+
+          {rentcastUnreliable && (
+            <div className="warning">
+              ⚠️ RentCast&apos;s automated estimate may be unreliable for this
+              address.
+            </div>
+          )}
 
           {radiusWarning && (
             <div className="warning">

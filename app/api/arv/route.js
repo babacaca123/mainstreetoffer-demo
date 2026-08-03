@@ -54,14 +54,26 @@ export async function GET(request) {
   const squareFootage = searchParams.get("squareFootage");
   const propertyType = searchParams.get("propertyType") || "Single Family";
 
+  if (!squareFootage || !(Number(squareFootage) > 0)) {
+    return Response.json(
+      { error: "Square footage is required and must be greater than 0." },
+      { status: 400 }
+    );
+  }
+
   const headers = { "X-Api-Key": apiKey, Accept: "application/json" };
 
   try {
     // AVM first: everything downstream needs the subject's bed/bath/coords.
-    const avmParams = new URLSearchParams({ address: address.trim(), compCount: "5" });
+    // squareFootage is always sent so the user's value overrides RentCast's
+    // public-record lookup for the subject property.
+    const avmParams = new URLSearchParams({
+      address: address.trim(),
+      compCount: "5",
+      squareFootage,
+    });
     if (bedrooms) avmParams.set("bedrooms", bedrooms);
     if (bathrooms) avmParams.set("bathrooms", bathrooms);
-    if (squareFootage) avmParams.set("squareFootage", squareFootage);
     const avm = await rcFetch("/avm/value", avmParams, headers);
 
     const subject = avm?.subjectProperty || {};
@@ -117,6 +129,7 @@ export async function GET(request) {
           saleDateRange: "365",
           limit: "25",
           radius: String(radius),
+          squareFootage,
         });
         setBedBathRange(p);
         const records = await rcFetch("/properties", p, headers);
