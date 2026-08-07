@@ -1,9 +1,15 @@
 const RENTCAST_BASE = "https://api.rentcast.io/v1";
 const RADIUS_STEPS = [2, 5, 10, 15];
+// Size bands, tightest first. Each widening only kicks in when the tighter
+// band can't produce MIN_COMPS; null means no size filter at all, the last
+// resort before giving up on a market.
+const SQFT_BANDS = [0.12, 0.2, null];
+const MIN_COMPS = 3;
+const TARGET_COMPS = 5;
 
-// Distance in miles between two lat/lon points (haversine). AVM comparables
-// include a distance field, but /properties records and /listings/sale
-// results don't, so we compute it from the subject's coordinates.
+// Distance in miles between two lat/lon points (haversine). /properties and
+// /listings/sale results don't carry a distance field, so we compute it from
+// the subject's coordinates.
 function milesBetween(lat1, lon1, lat2, lon2) {
   if ([lat1, lon1, lat2, lon2].some((v) => v == null || isNaN(v))) return null;
   const toRad = (d) => (d * Math.PI) / 180;
@@ -26,7 +32,7 @@ function byDistance(a, b) {
 // RentCast connection leaves the client spinning forever.
 const RC_TIMEOUT_MS = 15000;
 
-async function rcFetch(path, params, headers) {
+async function rcFetch(path, params, headers, { softFail = false } = {}) {
   let res;
   try {
     res = await fetch(`${RENTCAST_BASE}${path}?${params}`, {
@@ -42,6 +48,8 @@ async function rcFetch(path, params, headers) {
     }
     throw err;
   }
+  // "No records found" is a normal outcome for a sparse market, not an error.
+  if (res.status === 404 && softFail) return null;
   if (!res.ok) {
     const body = await res.text();
     throw new Error(`RentCast ${path} request failed (${res.status}): ${body}`);
@@ -76,26 +84,28 @@ export async function GET(request) {
     );
   }
 
+  const sqftNum = Number(squareFootage);
   const headers = { "X-Api-Key": apiKey, Accept: "application/json" };
 
   try {
-    // AVM first: everything downstream needs the subject's bed/bath/coords.
-    // squareFootage is always sent so the user's value overrides RentCast's
-    // public-record lookup for the subject property.
-    const avmParams = new URLSearchParams({
-      address: address.trim(),
-      compCount: "5",
-      squareFootage,
-    });
-    if (bedrooms) avmParams.set("bedrooms", bedrooms);
-    if (bathrooms) avmParams.set("bathrooms", bathrooms);
-    const avm = await rcFetch("/avm/value", avmParams, headers);
+    // Resolve the subject from public records first. We need its coordinates
+    // to compute comp distances, and its bed/bath when the user left those
+    // blank. Square footage is never taken from here — the user's entry wins.
+    const subjRecords = await rcFetch(
+      "/properties",
+      new URLSearchParams({ address: address.trim() }),
+      headers,
+      { softFail: true }
+    );
+    const subject =
+      (Array.isArray(subjRecords) ? subjRecords[0] : subjRecords) || null;
 
-    const subject = avm?.subjectProperty || {};
-    const subjectBeds = bedrooms ? Number(bedrooms) : subject.bedrooms ?? null;
-    const subjectBaths = bathrooms ? Number(bathrooms) : subject.bathrooms ?? null;
-    const subjectLat = subject.latitude ?? avm?.latitude ?? null;
-    const subjectLon = subject.longitude ?? avm?.longitude ?? null;
+    const subjectBeds = bedrooms ? Number(bedrooms) : subject?.bedrooms ?? null;
+    const subjectBaths = bathrooms
+      ? Number(bathrooms)
+      : subject?.bathrooms ?? null;
+    const subjectLat = subject?.latitude ?? null;
+    const subjectLon = subject?.longitude ?? null;
 
     const setBedBathRange = (params) => {
       if (subjectBeds != null && !isNaN(subjectBeds)) {
@@ -106,64 +116,58 @@ export async function GET(request) {
       }
     };
 
-    // --- Sold comps, attempt 1: AVM comparables + bed/bath/sqft filter ---
-    const filter = { total: 0, droppedMissing: 0, droppedBedBath: 0 };
-    const rawComps = avm?.comparables || [];
-    filter.total = rawComps.length;
-    const avmComps = rawComps.filter((c) => {
-      if (c.bedrooms == null || c.bathrooms == null || c.squareFootage == null) {
-        filter.droppedMissing++;
-        return false;
-      }
-      if (
-        (subjectBeds != null && Math.abs(c.bedrooms - subjectBeds) > 1) ||
-        (subjectBaths != null && Math.abs(c.bathrooms - subjectBaths) > 1)
-      ) {
-        filter.droppedBedBath++;
-        return false;
-      }
-      return true;
-    });
+    const isSubject = (r) =>
+      (subject?.id != null && r.id === subject.id) ||
+      (subject?.formattedAddress != null &&
+        r.formattedAddress === subject.formattedAddress);
 
-    const sold = {
-      comps: avmComps,
-      source: "avm",
-      radius: null,
-      filter,
-      avmValidCount: avmComps.length,
+    // Apply the size band after fetching rather than as a query parameter:
+    // the records come back whole, so trying a tighter band and then a wider
+    // one costs no extra API calls. (Sending squareFootage to /properties
+    // also filters comps rather than describing the subject, and an exact
+    // value matches almost nothing.)
+    const pickBand = (pool) => {
+      for (const pct of SQFT_BANDS) {
+        const tier =
+          pct == null
+            ? pool
+            : pool.filter(
+                (c) => Math.abs(c.squareFootage - sqftNum) <= sqftNum * pct
+              );
+        if (pct == null || tier.length >= MIN_COMPS) {
+          return { comps: tier, band: pct, droppedSqft: pool.length - tier.length };
+        }
+      }
     };
 
-    // /properties has no "subject" — squareFootage there filters the returned
-    // comps, and an exact value matches almost nothing (and takes ~10s per
-    // call). Size-match comps with a ±25% band instead; the subject's own
-    // sqft in the math always comes from the user's entry, not public records.
-    const sqftNum = Number(squareFootage);
-    const sqftBand = `${Math.round(sqftNum * 0.75)}:${Math.round(sqftNum * 1.25)}`;
-
-    // --- Sold comps, attempt 2: /properties fallback with radius step-up ---
-    const findSoldFallback = async () => {
-      let best = [];
-      let bestRadius = null;
+    // --- Sold comps: /properties, verified sales in the last 365 days ---
+    const findSoldComps = async () => {
+      let best = null;
       for (const radius of RADIUS_STEPS) {
         const p = new URLSearchParams({
           address: address.trim(),
           propertyType,
           saleDateRange: "365",
-          limit: "25",
+          limit: "50",
           radius: String(radius),
-          squareFootage: sqftBand,
         });
         setBedBathRange(p);
-        const records = await rcFetch("/properties", p, headers);
-        const valid = (Array.isArray(records) ? records : [])
-          .filter(
-            (r) =>
+        const records =
+          (await rcFetch("/properties", p, headers, { softFail: true })) || [];
+        const list = Array.isArray(records) ? records : [records];
+
+        let droppedIncomplete = 0;
+        const pool = list
+          .filter((r) => {
+            if (isSubject(r)) return false;
+            const complete =
               r.bedrooms != null &&
               r.bathrooms != null &&
-              r.squareFootage != null &&
-              r.lastSalePrice > 0 &&
-              r.formattedAddress !== subject.formattedAddress
-          )
+              r.squareFootage > 0 &&
+              r.lastSalePrice > 0;
+            if (!complete) droppedIncomplete++;
+            return complete;
+          })
           .map((r) => ({
             id: r.id,
             formattedAddress: r.formattedAddress,
@@ -176,15 +180,33 @@ export async function GET(request) {
               r.distance ??
               milesBetween(subjectLat, subjectLon, r.latitude, r.longitude),
           }))
-          .sort(byDistance)
-          .slice(0, 5);
-        if (valid.length > best.length) {
-          best = valid;
-          bestRadius = radius;
+          .sort(byDistance);
+
+        const picked = pickBand(pool);
+        const comps = picked.comps.slice(0, TARGET_COMPS);
+
+        if (!best || comps.length > best.comps.length) {
+          best = {
+            comps,
+            radius,
+            band: picked.band,
+            filter: {
+              fetched: list.length,
+              droppedIncomplete,
+              droppedSqft: picked.droppedSqft,
+            },
+          };
         }
-        if (best.length >= 5) break;
+        if (best.comps.length >= TARGET_COMPS) break;
       }
-      return { best, bestRadius };
+      return (
+        best || {
+          comps: [],
+          radius: null,
+          band: SQFT_BANDS[0],
+          filter: { fetched: 0, droppedIncomplete: 0, droppedSqft: 0 },
+        }
+      );
     };
 
     // --- Active listings with the same radius step-up ---
@@ -200,7 +222,8 @@ export async function GET(request) {
           propertyType,
         });
         setBedBathRange(p);
-        const results = await rcFetch("/listings/sale", p, headers);
+        const results =
+          (await rcFetch("/listings/sale", p, headers, { softFail: true })) || [];
         const valid = (Array.isArray(results) ? results : [])
           .filter((l) => l.price > 0 && l.squareFootage > 0)
           .map((l) => ({
@@ -210,37 +233,34 @@ export async function GET(request) {
               milesBetween(subjectLat, subjectLon, l.latitude, l.longitude),
           }))
           .sort(byDistance)
-          .slice(0, 5);
+          .slice(0, TARGET_COMPS);
         if (valid.length > best.length) {
           best = valid;
           bestRadius = radius;
         }
-        if (best.length >= 5) break;
+        if (best.length >= TARGET_COMPS) break;
       }
       return { best, bestRadius };
     };
 
     // The two searches are independent — run them concurrently so a slow
     // radius step-up in one doesn't stack onto the other.
-    const [soldFallback, listings] = await Promise.all([
-      avmComps.length < 5 ? findSoldFallback() : Promise.resolve(null),
+    const [sold, listings] = await Promise.all([
+      findSoldComps(),
       findActiveListings(),
     ]);
 
-    // Only replace the AVM comps if the fallback actually did better.
-    if (soldFallback && soldFallback.best.length > avmComps.length) {
-      sold.comps = soldFallback.best;
-      sold.source = "properties";
-      sold.radius = soldFallback.bestRadius;
-    }
-
-    const listingsBest = listings.best;
-    const listingsRadius = listings.bestRadius;
-
     return Response.json({
-      avm,
+      subject: subject
+        ? {
+            formattedAddress: subject.formattedAddress,
+            propertyType: subject.propertyType,
+            bedrooms: subject.bedrooms,
+            bathrooms: subject.bathrooms,
+          }
+        : null,
       sold,
-      listings: { results: listingsBest, radius: listingsRadius },
+      listings: { results: listings.best, radius: listings.bestRadius },
     });
   } catch (err) {
     const isRentcast = err.message.startsWith("RentCast");

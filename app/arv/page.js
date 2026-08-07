@@ -25,7 +25,19 @@ function fmtNum(n) {
   return n.toLocaleString("en-US");
 }
 
-function CompTable({ rows }) {
+function fmtDate(s) {
+  if (!s) return "—";
+  const d = new Date(s);
+  if (isNaN(d)) return "—";
+  return d.toLocaleDateString("en-US", {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function CompTable({ rows, showSoldDate = false }) {
   if (!rows.length) return <p className="muted">No results returned.</p>;
   return (
     <table>
@@ -33,6 +45,7 @@ function CompTable({ rows }) {
         <tr>
           <th>Address</th>
           <th>Price</th>
+          {showSoldDate && <th>Sold Date</th>}
           <th>Sqft</th>
           <th>Beds/Baths</th>
           <th>Distance</th>
@@ -44,6 +57,7 @@ function CompTable({ rows }) {
           <tr key={c.id || i}>
             <td>{c.formattedAddress || c.addressLine1 || "—"}</td>
             <td>{fmtMoney(c.price)}</td>
+            {showSoldDate && <td>{fmtDate(c.saleDate)}</td>}
             <td>{fmtNum(c.squareFootage)}</td>
             <td>
               {c.bedrooms ?? "—"} / {c.bathrooms ?? "—"}
@@ -127,7 +141,13 @@ function ArvTool() {
   let math = null;
   const sold = data?.sold;
   const listingsMeta = data?.listings;
-  const soldFilter = sold?.filter || { total: 0, droppedMissing: 0, droppedBedBath: 0 };
+  const soldFilter = sold?.filter || {
+    fetched: 0,
+    droppedIncomplete: 0,
+    droppedSqft: 0,
+  };
+  // null band = no size filter could be applied and still leave enough comps
+  const bandLabel = sold?.band != null ? `±${Math.round(sold.band * 100)}%` : null;
 
   if (data) {
     const withPpsf = (c) => ({
@@ -144,9 +164,7 @@ function ArvTool() {
     // without a valid price and sqft never contribute to the average.
     const allComps = [...soldComps, ...activeListings];
     const ppsfValues = allComps.map((c) => c.ppsf).filter((v) => v != null);
-    const subjectSqft = form.squareFootage
-      ? Number(form.squareFootage)
-      : data.avm?.subjectProperty?.squareFootage ?? null;
+    const subjectSqft = Number(form.squareFootage) || null;
 
     if (ppsfValues.length && subjectSqft) {
       const avgPpsf = ppsfValues.reduce((a, b) => a + b, 0) / ppsfValues.length;
@@ -282,34 +300,32 @@ function ArvTool() {
 
           <h2>
             Sold Comps ({soldComps.length})
-            {sold?.source === "properties" && sold?.radius != null && (
+            {sold?.radius != null && (
               <span className="muted"> — found within {sold.radius} mi radius</span>
             )}
             {soldComps.length < 5 && (
               <span className="muted"> (fewer than 5 valid comps found)</span>
             )}
           </h2>
-          {sold?.source === "properties" && (
-            <p className="muted">
-              RentCast AVM returned only {sold.avmValidCount} valid comp
-              {sold.avmValidCount === 1 ? "" : "s"} after filtering — fell back
-              to public sold records (last 365 days, {form.propertyType},
-              ±1 bed/bath, 5 closest).
-            </p>
-          )}
-          {sold?.source === "avm" &&
-            (soldFilter.droppedMissing > 0 || soldFilter.droppedBedBath > 0) && (
+          <p className="muted">
+            Verified public sale records — sold in the last 365 days,{" "}
+            {form.propertyType}, ±1 bed/bath,{" "}
+            {bandLabel
+              ? `within ${bandLabel} of subject sqft`
+              : "no size band (too few comps matched one)"}
+            , 5 closest.
+          </p>
+          {soldFilter.fetched > 0 &&
+            (soldFilter.droppedIncomplete > 0 || soldFilter.droppedSqft > 0) && (
               <p className="muted">
-                Filtered out{" "}
-                {soldFilter.droppedMissing + soldFilter.droppedBedBath} of{" "}
-                {soldFilter.total} comps returned by RentCast
-                {soldFilter.droppedMissing > 0 &&
-                  ` · ${soldFilter.droppedMissing} missing beds/baths/sqft`}
-                {soldFilter.droppedBedBath > 0 &&
-                  ` · ${soldFilter.droppedBedBath} outside ±1 bed/bath of subject`}
+                Searched {soldFilter.fetched} sale records at that radius
+                {soldFilter.droppedIncomplete > 0 &&
+                  ` · ${soldFilter.droppedIncomplete} skipped for missing beds/baths/sqft/sale price`}
+                {soldFilter.droppedSqft > 0 &&
+                  ` · ${soldFilter.droppedSqft} outside the ${bandLabel} size band`}
               </p>
             )}
-          <CompTable rows={soldComps} />
+          <CompTable rows={soldComps} showSoldDate />
 
           <h2>
             Active Listings ({activeListings.length})
@@ -328,18 +344,18 @@ function ArvTool() {
               <div className="card">
                 <p className="muted">
                   Using {math.usedCount} of {math.compCount} comps shown above (
-                  {soldComps.length} sold
-                  {sold?.source === "properties"
-                    ? " from public records"
-                    : ""}{" "}
-                  + {activeListings.length} active)
+                  {soldComps.length} sold + {activeListings.length} active)
                   {math.compCount - math.usedCount > 0 &&
                     ` · ${math.compCount - math.usedCount} skipped for missing price or sqft`}
-                  {sold?.source === "avm" &&
-                    soldFilter.droppedMissing + soldFilter.droppedBedBath > 0 &&
+                  {soldFilter.droppedIncomplete + soldFilter.droppedSqft > 0 &&
                     ` · ${
-                      soldFilter.droppedMissing + soldFilter.droppedBedBath
-                    } sold comps were already excluded by the filter above`}
+                      soldFilter.droppedIncomplete + soldFilter.droppedSqft
+                    } sale records were already excluded by the filters above`}
+                </p>
+                <p className="muted">
+                  The sold comps are verified public sale records — each one has
+                  a confirmed sale date and recorded sale price from the last 12
+                  months. Active listings are asking prices, not sales.
                 </p>
                 <p>
                   Average $/sqft across {math.usedCount} comps:{" "}
