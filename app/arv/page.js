@@ -1,7 +1,10 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useCallback, useMemo, useState } from "react";
 import { useSearchParams } from "next/navigation";
+import { INCLUDE_ACTIVE_IN_CORE_ARV } from "../lib/config";
+import AddressInput from "./AddressInput";
+import CompMap from "./CompMap";
 
 const PROPERTY_TYPES = [
   "Single Family",
@@ -37,37 +40,112 @@ function fmtDate(s) {
   });
 }
 
-function CompTable({ rows, showSoldDate = false }) {
+function median(sortedValues) {
+  if (!sortedValues.length) return null;
+  const mid = Math.floor(sortedValues.length / 2);
+  return sortedValues.length % 2
+    ? sortedValues[mid]
+    : (sortedValues[mid - 1] + sortedValues[mid]) / 2;
+}
+
+// RentCast gives us no photos and no listing URL. A Realtor.com *search* URL
+// built from the address is the reliable stand-in — their detail-page URLs
+// need an internal property ID we don't have, so linking to one would 404.
+function realtorUrl(address) {
+  if (!address) return null;
+  const slug = address
+    .trim()
+    .split(",")
+    .map((part) => part.trim().replace(/\s+/g, "-"))
+    .filter(Boolean)
+    .join("_");
+  if (!slug) return null;
+  return `https://www.realtor.com/realestateandhomes-search/${encodeURIComponent(
+    slug
+  )}`;
+}
+
+function CompTable({ kind, rows, excluded, onToggle }) {
   if (!rows.length) return <p className="muted">No results returned.</p>;
+  const isSold = kind === "sold";
+
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>Address</th>
-          <th>Price</th>
-          {showSoldDate && <th>Sold Date</th>}
-          <th>Sqft</th>
-          <th>Beds/Baths</th>
-          <th>Distance</th>
-          <th>$/Sqft</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((c, i) => (
-          <tr key={c.id || i}>
-            <td>{c.formattedAddress || c.addressLine1 || "—"}</td>
-            <td>{fmtMoney(c.price)}</td>
-            {showSoldDate && <td>{fmtDate(c.saleDate)}</td>}
-            <td>{fmtNum(c.squareFootage)}</td>
-            <td>
-              {c.bedrooms ?? "—"} / {c.bathrooms ?? "—"}
-            </td>
-            <td>{c.distance != null ? `${c.distance.toFixed(2)} mi` : "—"}</td>
-            <td>{c.ppsf != null ? fmtMoney(c.ppsf) : "—"}</td>
+    <div className="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th className="col-check">Use</th>
+            <th>Address</th>
+            <th>{isSold ? "Sold Price" : "List Price"}</th>
+            <th>{isSold ? "Sold Date" : "Status"}</th>
+            <th>Sqft</th>
+            <th>Beds/Baths</th>
+            <th>Distance</th>
+            <th>$/Sqft</th>
           </tr>
-        ))}
-      </tbody>
-    </table>
+        </thead>
+        <tbody>
+          {rows.map((c) => {
+            const off = excluded.has(c.key);
+            const link = realtorUrl(c.formattedAddress);
+            const address = c.formattedAddress || "—";
+            // Only worth surfacing when there's more than one event — a
+            // single sale is already shown in the Sold Price column.
+            const history = (c.saleHistory || []).length > 1 ? c.saleHistory : null;
+
+            return (
+              <tr key={c.key} className={off ? "comp-excluded" : undefined}>
+                <td className="col-check">
+                  <input
+                    type="checkbox"
+                    checked={!off}
+                    onChange={() => onToggle(c.key)}
+                    aria-label={`Include ${address} in the ARV calculation`}
+                  />
+                </td>
+                <td>
+                  <div className="comp-address">{address}</div>
+                  {link && (
+                    <a
+                      className="comp-link"
+                      href={link}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      View on Realtor.com →
+                    </a>
+                  )}
+                  {history && (
+                    <div className="sale-history">
+                      <span className="sale-history-label">Sale history</span>
+                      {history.map((e, i) => (
+                        <span key={`${e.date}-${i}`} className="sale-event">
+                          {fmtDate(e.date)} · {fmtMoney(e.price)}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </td>
+                <td>{fmtMoney(c.price)}</td>
+                <td>
+                  {isSold
+                    ? fmtDate(c.saleDate)
+                    : c.mlsStatus || c.status || "—"}
+                </td>
+                <td>{fmtNum(c.squareFootage)}</td>
+                <td>
+                  {c.bedrooms ?? "—"} / {c.bathrooms ?? "—"}
+                </td>
+                <td>
+                  {c.distance != null ? `${c.distance.toFixed(2)} mi` : "—"}
+                </td>
+                <td>{c.ppsf != null ? fmtMoney(c.ppsf) : "—"}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+    </div>
   );
 }
 
@@ -86,12 +164,35 @@ function ArvTool() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
   const [data, setData] = useState(null);
+  // Snapshot of what was actually searched, so editing the form afterwards
+  // doesn't silently change the numbers already on screen.
+  const [query, setQuery] = useState(null);
+  // Comp keys the user has switched off. Reset on every new lookup.
+  const [excluded, setExcluded] = useState(() => new Set());
 
   const onChange = (e) =>
     setForm((f) => ({ ...f, [e.target.name]: e.target.value }));
 
+  const onAddressChange = useCallback(
+    (address) => setForm((f) => ({ ...f, address })),
+    []
+  );
+
+  const toggleComp = useCallback((key) => {
+    setExcluded((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+
   async function onSubmit(e) {
     e.preventDefault();
+    if (!form.address.trim()) {
+      setError("Address is required.");
+      return;
+    }
     if (!(Number(form.squareFootage) > 0)) {
       setError("Square footage is required and must be greater than 0.");
       return;
@@ -99,6 +200,7 @@ function ArvTool() {
     setLoading(true);
     setError(null);
     setData(null);
+    setExcluded(new Set());
     try {
       const params = new URLSearchParams({
         address: form.address,
@@ -124,6 +226,7 @@ function ArvTool() {
       }
       if (!res.ok) throw new Error(json.error || `Request failed (${res.status})`);
       setData(json);
+      setQuery({ ...form });
     } catch (err) {
       setError(
         err.name === "TimeoutError" || err.name === "AbortError"
@@ -135,10 +238,60 @@ function ArvTool() {
     }
   }
 
-  // ---- Derived results (filtering happens server-side in /api/arv) ----
-  let soldComps = [];
-  let activeListings = [];
-  let math = null;
+  // ---- Comps, keyed and priced ----
+  const { soldComps, activeListings } = useMemo(() => {
+    const prep = (list, group) =>
+      (list || []).map((c, i) => ({
+        ...c,
+        // Namespaced: the same property can legitimately appear as both a
+        // recent sale and an active relisting, and the raw ids would collide.
+        key: `${group}:${c.id ?? c.formattedAddress ?? i}`,
+        ppsf:
+          c.price > 0 && c.squareFootage > 0 ? c.price / c.squareFootage : null,
+      }));
+    return {
+      soldComps: prep(data?.sold?.comps, "sold"),
+      activeListings: prep(data?.listings?.results, "active"),
+    };
+  }, [data]);
+
+  const includedSold = useMemo(
+    () => soldComps.filter((c) => !excluded.has(c.key)),
+    [soldComps, excluded]
+  );
+  const includedActive = useMemo(
+    () => activeListings.filter((c) => !excluded.has(c.key)),
+    [activeListings, excluded]
+  );
+
+  // ---- Live ARV math over whatever is currently toggled on ----
+  const stats = useMemo(() => {
+    const subjectSqft = Number(query?.squareFootage) || null;
+    if (!subjectSqft) return null;
+
+    const pool = INCLUDE_ACTIVE_IN_CORE_ARV
+      ? [...includedSold, ...includedActive]
+      : includedSold;
+    const values = pool
+      .map((c) => c.ppsf)
+      .filter((v) => v != null)
+      .sort((a, b) => a - b);
+    if (!values.length) return null;
+
+    const medianPpsf = median(values);
+    const avgPpsf = values.reduce((a, b) => a + b, 0) / values.length;
+    return {
+      usedCount: values.length,
+      subjectSqft,
+      medianPpsf,
+      avgPpsf,
+      medianArv: medianPpsf * subjectSqft,
+      averageArv: avgPpsf * subjectSqft,
+      low: values[0],
+      high: values[values.length - 1],
+    };
+  }, [includedSold, includedActive, query]);
+
   const sold = data?.sold;
   const listingsMeta = data?.listings;
   const soldFilter = sold?.filter || {
@@ -149,41 +302,15 @@ function ArvTool() {
   // null band = no size filter could be applied and still leave enough comps
   const bandLabel = sold?.band != null ? `±${Math.round(sold.band * 100)}%` : null;
 
-  if (data) {
-    const withPpsf = (c) => ({
-      ...c,
-      ppsf:
-        c.price > 0 && c.squareFootage > 0 ? c.price / c.squareFootage : null,
-    });
-
-    soldComps = (sold?.comps || []).map(withPpsf);
-    activeListings = (listingsMeta?.results || []).map(withPpsf);
-
-    // Comp-based ARV: average $/sqft across the comps that survived
-    // filtering (sold + active), times the subject's square footage. Comps
-    // without a valid price and sqft never contribute to the average.
-    const allComps = [...soldComps, ...activeListings];
-    const ppsfValues = allComps.map((c) => c.ppsf).filter((v) => v != null);
-    const subjectSqft = Number(form.squareFootage) || null;
-
-    if (ppsfValues.length && subjectSqft) {
-      const avgPpsf = ppsfValues.reduce((a, b) => a + b, 0) / ppsfValues.length;
-      math = {
-        compCount: allComps.length,
-        usedCount: ppsfValues.length,
-        avgPpsf,
-        subjectSqft,
-        compBasedArv: avgPpsf * subjectSqft,
-      };
-    }
-  }
-
   const radiusWarning =
     (sold?.radius ?? 0) > 5 || (listingsMeta?.radius ?? 0) > 5;
 
+  const excludedCount = excluded.size;
+
+  // Median is the headline figure, so it's what carries through to MAO.
   const maoHref =
-    rehab != null && math != null
-      ? `/mao?rehab=${encodeURIComponent(rehab)}&arv=${Math.round(math.compBasedArv)}`
+    rehab != null && stats != null
+      ? `/mao?rehab=${encodeURIComponent(rehab)}&arv=${Math.round(stats.medianArv)}`
       : null;
 
   return (
@@ -203,12 +330,10 @@ function ArvTool() {
       <form className="arv-form" onSubmit={onSubmit}>
         <label>
           Address
-          <input
-            name="address"
-            required
-            placeholder="123 Main St, Atlanta, GA, 30301"
+          <AddressInput
             value={form.address}
-            onChange={onChange}
+            onChange={onAddressChange}
+            placeholder="123 Main St, Atlanta, GA, 30301"
           />
         </label>
         <div className="form-row">
@@ -268,25 +393,50 @@ function ArvTool() {
 
       {data && (
         <>
+          {data.geocode?.normalized && (
+            <p className="muted resolved-note">
+              Resolved to <strong>{data.geocode.matchedAddress}</strong>
+              {data.geocode.ambiguous &&
+                " — the address matched more than one record, so the closest match was used."}
+            </p>
+          )}
+
           <h2>ARV Estimate</h2>
           <div className="card">
-            {math ? (
+            {stats ? (
               <>
-                <div
-                  className="big"
-                  style={{ fontSize: "1.75rem", fontWeight: 700 }}
-                >
-                  {fmtMoney(math.compBasedArv)}
-                </div>
+                <div className="arv-headline">{fmtMoney(stats.medianArv)}</div>
                 <p className="muted">
-                  Comp-Based ARV · {fmtMoney(math.avgPpsf)}/sqft ×{" "}
-                  {fmtNum(math.subjectSqft)} sqft
+                  Median $/sqft · {fmtMoney(stats.medianPpsf)}/sqft ×{" "}
+                  {fmtNum(stats.subjectSqft)} sqft
                 </p>
+                <div className="arv-secondary">
+                  <div>
+                    <span className="muted">Average $/sqft ARV</span>
+                    <strong>{fmtMoney(stats.averageArv)}</strong>
+                    <span className="muted">
+                      {" "}
+                      ({fmtMoney(stats.avgPpsf)}/sqft)
+                    </span>
+                  </div>
+                  <div className="muted">
+                    Based on {stats.usedCount} comp
+                    {stats.usedCount === 1 ? "" : "s"} ·{" "}
+                    {INCLUDE_ACTIVE_IN_CORE_ARV
+                      ? "sold + active"
+                      : "sold only"}{" "}
+                    · $/sqft range {fmtMoney(stats.low)}–{fmtMoney(stats.high)}
+                    {excludedCount > 0 &&
+                      ` · ${excludedCount} comp${
+                        excludedCount === 1 ? "" : "s"
+                      } excluded by you`}
+                  </div>
+                </div>
               </>
             ) : (
               <p className="muted">
-                Not enough valid comp data to compute a Comp-Based ARV for
-                this address.
+                No comps are currently included — switch at least one back on to
+                calculate an ARV.
               </p>
             )}
           </div>
@@ -297,6 +447,13 @@ function ArvTool() {
               reliable.
             </div>
           )}
+
+          <h2>Comp Map</h2>
+          <CompMap
+            subject={data.subject}
+            sold={includedSold}
+            active={includedActive}
+          />
 
           <h2>
             Sold Comps ({soldComps.length})
@@ -309,11 +466,15 @@ function ArvTool() {
           </h2>
           <p className="muted">
             Verified public sale records — sold in the last 365 days,{" "}
-            {form.propertyType}, ±1 bed/bath,{" "}
+            {query?.propertyType}, ±1 bed/bath,{" "}
             {bandLabel
               ? `within ${bandLabel} of subject sqft`
               : "no size band (too few comps matched one)"}
-            , 5 closest.
+            , 5 closest.{" "}
+            {INCLUDE_ACTIVE_IN_CORE_ARV
+              ? "These feed the ARV alongside active listings."
+              : "These are the comps the ARV is calculated from."}{" "}
+            Uncheck any comp to drop it from the calculation.
           </p>
           {soldFilter.fetched > 0 &&
             (soldFilter.droppedIncomplete > 0 || soldFilter.droppedSqft > 0) && (
@@ -325,7 +486,12 @@ function ArvTool() {
                   ` · ${soldFilter.droppedSqft} outside the ${bandLabel} size band`}
               </p>
             )}
-          <CompTable rows={soldComps} showSoldDate />
+          <CompTable
+            kind="sold"
+            rows={soldComps}
+            excluded={excluded}
+            onToggle={toggleComp}
+          />
 
           <h2>
             Active Listings ({activeListings.length})
@@ -336,35 +502,58 @@ function ArvTool() {
               </span>
             )}
           </h2>
-          <CompTable rows={activeListings} />
+          <p className="muted">
+            Asking prices, not sales.{" "}
+            {INCLUDE_ACTIVE_IN_CORE_ARV
+              ? "These are currently included in the ARV calculation."
+              : "Market context only — these do not feed the ARV calculation. Unchecking one removes it from the map."}
+          </p>
+          <CompTable
+            kind="active"
+            rows={activeListings}
+            excluded={excluded}
+            onToggle={toggleComp}
+          />
 
-          {math && (
+          {stats && (
             <>
               <h2>Show the math</h2>
               <div className="card">
                 <p className="muted">
-                  Using {math.usedCount} of {math.compCount} comps shown above (
-                  {soldComps.length} sold + {activeListings.length} active)
-                  {math.compCount - math.usedCount > 0 &&
-                    ` · ${math.compCount - math.usedCount} skipped for missing price or sqft`}
+                  Using {stats.usedCount} comp
+                  {stats.usedCount === 1 ? "" : "s"} —{" "}
+                  {INCLUDE_ACTIVE_IN_CORE_ARV
+                    ? `${includedSold.length} sold + ${includedActive.length} active`
+                    : `${includedSold.length} sold (active listings excluded by configuration)`}
+                  {excludedCount > 0 &&
+                    ` · ${excludedCount} comp${
+                      excludedCount === 1 ? "" : "s"
+                    } switched off manually`}
                   {soldFilter.droppedIncomplete + soldFilter.droppedSqft > 0 &&
                     ` · ${
                       soldFilter.droppedIncomplete + soldFilter.droppedSqft
                     } sale records were already excluded by the filters above`}
                 </p>
+                <p>
+                  Median $/sqft: <strong>{fmtMoney(stats.medianPpsf)}</strong> ×{" "}
+                  {fmtNum(stats.subjectSqft)} sqft ={" "}
+                  <strong>{fmtMoney(stats.medianArv)}</strong>
+                </p>
+                <p>
+                  Average $/sqft: <strong>{fmtMoney(stats.avgPpsf)}</strong> ×{" "}
+                  {fmtNum(stats.subjectSqft)} sqft ={" "}
+                  <strong>{fmtMoney(stats.averageArv)}</strong>
+                </p>
+                <p className="muted">
+                  Median is the headline figure and the one passed to the MAO
+                  step — it's less sensitive to a single unusual comp than the
+                  average. Both update instantly as comps are toggled.
+                </p>
                 <p className="muted">
                   The sold comps are verified public sale records — each one has
                   a confirmed sale date and recorded sale price from the last 12
-                  months. Active listings are asking prices, not sales.
-                </p>
-                <p>
-                  Average $/sqft across {math.usedCount} comps:{" "}
-                  <strong>{fmtMoney(math.avgPpsf)}</strong>
-                </p>
-                <p>
-                  {fmtMoney(math.avgPpsf)} × {fmtNum(math.subjectSqft)} sqft
-                  (subject) ={" "}
-                  <strong>{fmtMoney(math.compBasedArv)}</strong>
+                  months. Where a comp has more than one recorded sale, both
+                  price/date pairs are listed under its address.
                 </p>
               </div>
             </>
@@ -373,8 +562,8 @@ function ArvTool() {
           {maoHref && (
             <div className="rehab-banner">
               <div>
-                Rehab: <strong>{fmtMoney(rehab)}</strong> · ARV (Comp-Based):{" "}
-                <strong>{fmtMoney(math.compBasedArv)}</strong>
+                Rehab: <strong>{fmtMoney(rehab)}</strong> · ARV (Median):{" "}
+                <strong>{fmtMoney(stats.medianArv)}</strong>
               </div>
               <a className="button" href={maoHref}>
                 Continue to MAO →

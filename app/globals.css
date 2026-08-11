@@ -12,7 +12,7 @@ body {
 }
 
 main {
-  max-width: 860px;
+  max-width: 1040px;
   margin: 0 auto;
   padding: 2rem 1rem 4rem;
 }
@@ -164,9 +164,157 @@ tr:last-child td {
   flex-wrap: wrap;
 }
 
+/* Checkboxes must not inherit the full-width sizing shared inputs use. */
+input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  cursor: pointer;
+  accent-color: #1d4ed8;
+}
+
+/* The comp tables carry more columns than a phone can show. */
+.table-wrap {
+  overflow-x: auto;
+}
+
+.col-check {
+  width: 2.75rem;
+  text-align: center;
+}
+
+td.col-check {
+  vertical-align: top;
+  padding-top: 0.65rem;
+}
+
+.comp-address {
+  font-weight: 500;
+}
+
+/* Excluded comps stay visible and re-checkable, just visibly inert. */
+.comp-excluded {
+  opacity: 0.45;
+}
+
+.comp-excluded .comp-address {
+  text-decoration: line-through;
+}
+
+.comp-link {
+  font-size: 0.78rem;
+  color: #1d4ed8;
+  text-decoration: none;
+}
+
+.comp-link:hover {
+  text-decoration: underline;
+}
+
+.sale-history {
+  margin-top: 0.3rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: baseline;
+  font-size: 0.78rem;
+  color: #555;
+}
+
+.sale-history-label {
+  font-weight: 600;
+  color: #444;
+}
+
+.sale-event {
+  background: #f0f0f3;
+  border-radius: 4px;
+  padding: 0.05rem 0.35rem;
+  white-space: nowrap;
+}
+
+.arv-headline {
+  font-size: 1.9rem;
+  font-weight: 700;
+  line-height: 1.2;
+}
+
+.arv-secondary {
+  margin-top: 0.85rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid #eee;
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.9rem;
+}
+
+.resolved-note {
+  margin-top: 1rem;
+}
+
+.comp-map {
+  height: 380px;
+  width: 100%;
+  border: 1px solid #e2e2e6;
+  border-radius: 8px;
+  background: #eee;
+}
+
+/* Leaflet panes sit above sticky headers by default; keep them contained. */
+.comp-map .leaflet-pane,
+.comp-map .leaflet-control {
+  z-index: 1;
+}
+
+.map-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+  margin-top: 0.5rem;
+}
+
+.dot {
+  display: inline-block;
+  width: 0.7rem;
+  height: 0.7rem;
+  border-radius: 50%;
+  margin-right: 0.15rem;
+}
+
+.dot-subject {
+  background: #1d4ed8;
+}
+
+.dot-sold {
+  background: #10b981;
+}
+
+.dot-active {
+  background: #f59e0b;
+}
+
+.legend-note {
+  margin-left: auto;
+  font-style: italic;
+}
+
+/* Google's autocomplete web component brings its own styling; match the
+   surrounding inputs so it doesn't look bolted on. */
+.places-host gmp-place-autocomplete {
+  width: 100%;
+}
+
+.picked-address {
+  margin: 0.35rem 0 0;
+}
+
 @media (max-width: 640px) {
   .form-row,
   .arv-compare {
     grid-template-columns: 1fr;
+  }
+
+  .legend-note {
+    margin-left: 0;
   }
 }

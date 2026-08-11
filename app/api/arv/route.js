@@ -1,3 +1,5 @@
+import { geocodeAddress } from "../../lib/geocode.mjs";
+
 const RENTCAST_BASE = "https://api.rentcast.io/v1";
 const RADIUS_STEPS = [2, 5, 10, 15];
 // Size bands, tightest first. Each widening only kicks in when the tighter
@@ -26,6 +28,31 @@ function byDistance(a, b) {
   if (a.distance == null) return 1;
   if (b.distance == null) return -1;
   return a.distance - b.distance;
+}
+
+// Raw recorded sale events for a property, newest first. RentCast returns a
+// `history` map keyed by date; we keep only actual sales (not listing events)
+// so the UI can show a price/date trail without interpreting it.
+function saleHistoryFrom(record) {
+  const events = Object.values(record.history || {})
+    .filter((h) => h && h.event === "Sale" && h.price > 0 && h.date)
+    .map((h) => ({ date: h.date, price: h.price }));
+
+  // Some records carry lastSalePrice without a matching history entry.
+  if (record.lastSalePrice > 0 && record.lastSaleDate) {
+    events.push({ date: record.lastSaleDate, price: record.lastSalePrice });
+  }
+
+  const seen = new Set();
+  return events
+    .filter((e) => {
+      const key = String(e.date).slice(0, 10);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => new Date(b.date) - new Date(a.date))
+    .slice(0, 4);
 }
 
 // No upstream call may hang the route indefinitely — without this a stalled
@@ -88,12 +115,44 @@ export async function GET(request) {
   const headers = { "X-Api-Key": apiKey, Accept: "application/json" };
 
   try {
-    // Resolve the subject from public records first. We need its coordinates
-    // to compute comp distances, and its bed/bath when the user left those
+    // --- Step 0: normalise the address before spending a RentCast call ---
+    const geo = await geocodeAddress(address);
+    if (!geo.ok && geo.reason !== "unavailable") {
+      return Response.json(
+        {
+          error:
+            "That address couldn't be found. Check the street number and " +
+            "spelling, and include the city and state (or ZIP) — " +
+            'for example "967 Ridley Rd, Palmetto, GA".',
+        },
+        { status: 400 }
+      );
+    }
+
+    // Use the normalised address when we have one; otherwise the user's raw
+    // input, so a Census outage degrades instead of blocking the lookup.
+    const searchAddress = geo.ok ? geo.matchedAddress : address.trim();
+    const geoLat = geo.ok ? geo.latitude : null;
+    const geoLon = geo.ok ? geo.longitude : null;
+
+    // Radius searches go by coordinates when we have them — that's the whole
+    // point of geocoding first, since it removes RentCast's own address
+    // resolution (and its chance to drift to a different street) entirely.
+    const setLocation = (p) => {
+      if (geoLat != null && geoLon != null) {
+        p.set("latitude", String(geoLat));
+        p.set("longitude", String(geoLon));
+      } else {
+        p.set("address", searchAddress);
+      }
+    };
+
+    // Resolve the subject from public records. We need its coordinates to
+    // compute comp distances, and its bed/bath when the user left those
     // blank. Square footage is never taken from here — the user's entry wins.
     const subjRecords = await rcFetch(
       "/properties",
-      new URLSearchParams({ address: address.trim() }),
+      new URLSearchParams({ address: searchAddress }),
       headers,
       { softFail: true }
     );
@@ -104,8 +163,8 @@ export async function GET(request) {
     const subjectBaths = bathrooms
       ? Number(bathrooms)
       : subject?.bathrooms ?? null;
-    const subjectLat = subject?.latitude ?? null;
-    const subjectLon = subject?.longitude ?? null;
+    const subjectLat = subject?.latitude ?? geoLat;
+    const subjectLon = subject?.longitude ?? geoLon;
 
     const setBedBathRange = (params) => {
       if (subjectBeds != null && !isNaN(subjectBeds)) {
@@ -145,12 +204,12 @@ export async function GET(request) {
       let best = null;
       for (const radius of RADIUS_STEPS) {
         const p = new URLSearchParams({
-          address: address.trim(),
           propertyType,
           saleDateRange: "365",
           limit: "50",
           radius: String(radius),
         });
+        setLocation(p);
         setBedBathRange(p);
         const records =
           (await rcFetch("/properties", p, headers, { softFail: true })) || [];
@@ -173,9 +232,12 @@ export async function GET(request) {
             formattedAddress: r.formattedAddress,
             price: r.lastSalePrice,
             saleDate: r.lastSaleDate,
+            saleHistory: saleHistoryFrom(r),
             bedrooms: r.bedrooms,
             bathrooms: r.bathrooms,
             squareFootage: r.squareFootage,
+            latitude: r.latitude,
+            longitude: r.longitude,
             distance:
               r.distance ??
               milesBetween(subjectLat, subjectLon, r.latitude, r.longitude),
@@ -215,19 +277,31 @@ export async function GET(request) {
       let bestRadius = RADIUS_STEPS[0];
       for (const radius of RADIUS_STEPS) {
         const p = new URLSearchParams({
-          address: address.trim(),
           radius: String(radius),
           status: "Active",
           limit: "5",
           propertyType,
         });
+        setLocation(p);
         setBedBathRange(p);
         const results =
           (await rcFetch("/listings/sale", p, headers, { softFail: true })) || [];
         const valid = (Array.isArray(results) ? results : [])
           .filter((l) => l.price > 0 && l.squareFootage > 0)
           .map((l) => ({
-            ...l,
+            id: l.id,
+            formattedAddress: l.formattedAddress,
+            price: l.price,
+            // Whatever RentCast actually reports — no invented statuses.
+            status: l.status ?? null,
+            mlsStatus: l.mlsStatus ?? null,
+            listedDate: l.listedDate ?? null,
+            saleHistory: saleHistoryFrom(l),
+            bedrooms: l.bedrooms,
+            bathrooms: l.bathrooms,
+            squareFootage: l.squareFootage,
+            latitude: l.latitude,
+            longitude: l.longitude,
             distance:
               l.distance ??
               milesBetween(subjectLat, subjectLon, l.latitude, l.longitude),
@@ -251,14 +325,21 @@ export async function GET(request) {
     ]);
 
     return Response.json({
-      subject: subject
+      geocode: geo.ok
         ? {
-            formattedAddress: subject.formattedAddress,
-            propertyType: subject.propertyType,
-            bedrooms: subject.bedrooms,
-            bathrooms: subject.bathrooms,
+            matchedAddress: geo.matchedAddress,
+            ambiguous: geo.ambiguous,
+            normalized: geo.matchedAddress !== address.trim(),
           }
-        : null,
+        : { unavailable: true },
+      subject: {
+        formattedAddress: subject?.formattedAddress ?? searchAddress,
+        propertyType: subject?.propertyType ?? propertyType,
+        bedrooms: subject?.bedrooms ?? null,
+        bathrooms: subject?.bathrooms ?? null,
+        latitude: subjectLat,
+        longitude: subjectLon,
+      },
       sold,
       listings: { results: listings.best, radius: listings.bestRadius },
     });
