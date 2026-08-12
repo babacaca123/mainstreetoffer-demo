@@ -298,14 +298,129 @@ td.col-check {
   font-style: italic;
 }
 
-/* Google's autocomplete web component brings its own styling; match the
-   surrounding inputs so it doesn't look bolted on. */
-.places-host gmp-place-autocomplete {
-  width: 100%;
+.legend-star {
+  color: #a855f7;
+  font-size: 0.95rem;
+  line-height: 1;
 }
 
-.picked-address {
-  margin: 0.35rem 0 0;
+/* Leaflet gives divIcons a white box and a border by default. */
+.manual-marker {
+  background: none;
+  border: none;
+}
+
+/* ---- Address typeahead ---- */
+
+.address-field {
+  position: relative;
+}
+
+.address-suggestions {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 2px);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background: #fff;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.12);
+  max-height: 15rem;
+  overflow-y: auto;
+}
+
+.address-suggestions li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.4rem 0.65rem;
+  font-size: 0.9rem;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.address-suggestions li.is-active {
+  background: #eef4ff;
+}
+
+.suggest-badge {
+  flex: none;
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #047857;
+  background: #e7f6ef;
+  border-radius: 4px;
+  padding: 0.05rem 0.3rem;
+}
+
+.suggest-spinner {
+  position: absolute;
+  right: 0.6rem;
+  top: 0.75rem;
+  width: 0.85rem;
+  height: 0.85rem;
+  border: 2px solid #ddd;
+  border-top-color: #1d4ed8;
+  border-radius: 50%;
+  animation: suggest-spin 0.7s linear infinite;
+}
+
+@keyframes suggest-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .suggest-spinner {
+    animation: none;
+  }
+}
+
+/* ---- Manual comps ---- */
+
+.manual-comp-form {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+.manual-comp-form .address-field {
+  flex: 1;
+}
+
+.manual-comp-form button {
+  flex: none;
+}
+
+.inline-error {
+  margin-top: 0.75rem;
+  font-size: 0.9rem;
+}
+
+.manual-notice {
+  margin: 0.75rem 0 0;
+}
+
+/* Sits inside a table cell alongside the Realtor.com link, so it has to read
+   as a link rather than inherit the primary button styling. */
+.link-button {
+  background: none;
+  border: none;
+  padding: 0;
+  margin-left: 0.6rem;
+  font-size: 0.78rem;
+  font-weight: 400;
+  color: #9b1c1c;
+  cursor: pointer;
+  text-decoration: underline;
 }
 
 @media (max-width: 640px) {
@@ -316,5 +431,10 @@ td.col-check {
 
   .legend-note {
     margin-left: 0;
+  }
+
+  .manual-comp-form {
+    flex-direction: column;
+    align-items: stretch;
   }
 }

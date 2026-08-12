@@ -65,9 +65,21 @@ function realtorUrl(address) {
   )}`;
 }
 
-function CompTable({ kind, rows, excluded, onToggle }) {
+// Attach the display key and $/sqft each comp is used by. Keys are namespaced
+// by group because the same property can legitimately appear as both a recent
+// sale and an active relisting, and the raw ids would collide — "manual:"
+// keeps hand-added comps clear of both.
+function prepComps(list, group) {
+  return (list || []).map((c, i) => ({
+    ...c,
+    key: `${group}:${c.id ?? c.formattedAddress ?? i}`,
+    ppsf: c.price > 0 && c.squareFootage > 0 ? c.price / c.squareFootage : null,
+  }));
+}
+
+function CompTable({ kind, rows, excluded, onToggle, onRemove }) {
   if (!rows.length) return <p className="muted">No results returned.</p>;
-  const isSold = kind === "sold";
+  const isSold = kind !== "active";
 
   return (
     <div className="table-wrap">
@@ -114,6 +126,15 @@ function CompTable({ kind, rows, excluded, onToggle }) {
                     >
                       View on Realtor.com →
                     </a>
+                  )}
+                  {onRemove && (
+                    <button
+                      type="button"
+                      className="link-button"
+                      onClick={() => onRemove(c.key)}
+                    >
+                      Remove
+                    </button>
                   )}
                   {history && (
                     <div className="sale-history">
@@ -169,6 +190,12 @@ function ArvTool() {
   const [query, setQuery] = useState(null);
   // Comp keys the user has switched off. Reset on every new lookup.
   const [excluded, setExcluded] = useState(() => new Set());
+  // Comps the user added by address themselves, in the order they added them.
+  const [manualComps, setManualComps] = useState([]);
+  const [manualAddress, setManualAddress] = useState("");
+  const [manualLoading, setManualLoading] = useState(false);
+  const [manualError, setManualError] = useState(null);
+  const [manualNotice, setManualNotice] = useState(null);
 
   const onChange = (e) =>
     setForm((f) => ({ ...f, [e.target.name]: e.target.value }));
@@ -201,6 +228,10 @@ function ArvTool() {
     setError(null);
     setData(null);
     setExcluded(new Set());
+    // A new subject property makes the previous hand-picked comps meaningless.
+    setManualComps([]);
+    setManualError(null);
+    setManualNotice(null);
     try {
       const params = new URLSearchParams({
         address: form.address,
@@ -239,21 +270,18 @@ function ArvTool() {
   }
 
   // ---- Comps, keyed and priced ----
-  const { soldComps, activeListings } = useMemo(() => {
-    const prep = (list, group) =>
-      (list || []).map((c, i) => ({
-        ...c,
-        // Namespaced: the same property can legitimately appear as both a
-        // recent sale and an active relisting, and the raw ids would collide.
-        key: `${group}:${c.id ?? c.formattedAddress ?? i}`,
-        ppsf:
-          c.price > 0 && c.squareFootage > 0 ? c.price / c.squareFootage : null,
-      }));
-    return {
-      soldComps: prep(data?.sold?.comps, "sold"),
-      activeListings: prep(data?.listings?.results, "active"),
-    };
-  }, [data]);
+  const { soldComps, activeListings } = useMemo(
+    () => ({
+      soldComps: prepComps(data?.sold?.comps, "sold"),
+      activeListings: prepComps(data?.listings?.results, "active"),
+    }),
+    [data]
+  );
+
+  const manualCompRows = useMemo(
+    () => prepComps(manualComps, "manual"),
+    [manualComps]
+  );
 
   const includedSold = useMemo(
     () => soldComps.filter((c) => !excluded.has(c.key)),
@@ -263,15 +291,111 @@ function ArvTool() {
     () => activeListings.filter((c) => !excluded.has(c.key)),
     [activeListings, excluded]
   );
+  const includedManual = useMemo(
+    () => manualCompRows.filter((c) => !excluded.has(c.key)),
+    [manualCompRows, excluded]
+  );
+
+  // ---- Adding a comp by hand ----
+  const removeManualComp = useCallback((key) => {
+    // Drop the row and the exclusion together, so re-adding the same address
+    // later doesn't come back pre-unchecked.
+    setManualComps((prev) =>
+      prev.filter((c, i) => `manual:${c.id ?? c.formattedAddress ?? i}` !== key)
+    );
+    setExcluded((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, []);
+
+  async function onAddManualComp(e) {
+    e.preventDefault();
+    const addr = manualAddress.trim();
+    if (!addr) {
+      setManualError("Enter an address to add.");
+      return;
+    }
+
+    setManualLoading(true);
+    setManualError(null);
+    setManualNotice(null);
+    try {
+      const params = new URLSearchParams({ address: addr });
+      // Sent so the comp gets a real distance from the subject, like the
+      // auto-found ones.
+      if (data?.subject?.latitude != null) {
+        params.set("subjectLat", String(data.subject.latitude));
+        params.set("subjectLon", String(data.subject.longitude));
+      }
+
+      const res = await fetch(`/api/comp?${params}`, {
+        signal: AbortSignal.timeout(30000),
+      });
+      const text = await res.text();
+      let json;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw new Error(
+          `Server returned an unexpected response (${res.status}).`
+        );
+      }
+      if (!res.ok) throw new Error(json.error || `Request failed (${res.status})`);
+
+      const comp = json.comp;
+      const sameAddress = (a, b) =>
+        (a || "").trim().toLowerCase() === (b || "").trim().toLowerCase();
+
+      // Adding a property that's already in the pool would double-weight it
+      // in the median, which is exactly the kind of silent error this tool
+      // exists to avoid.
+      if (manualComps.some((c) => sameAddress(c.formattedAddress, comp.formattedAddress))) {
+        setManualError(`${comp.formattedAddress} has already been added.`);
+        return;
+      }
+      if (
+        [...soldComps, ...activeListings].some((c) =>
+          sameAddress(c.formattedAddress, comp.formattedAddress)
+        )
+      ) {
+        setManualError(
+          `${comp.formattedAddress} is already in the comps found automatically — it's in one of the tables below.`
+        );
+        return;
+      }
+
+      setManualComps((prev) => [...prev, comp]);
+      setManualAddress("");
+      setManualNotice(
+        comp.price > 0 && comp.squareFootage > 0
+          ? `Added ${comp.formattedAddress}.`
+          : `Added ${comp.formattedAddress}, but RentCast has no recorded sale price and square footage for it, so it can't contribute a $/sqft and won't move the ARV.`
+      );
+    } catch (err) {
+      setManualError(
+        err.name === "TimeoutError" || err.name === "AbortError"
+          ? "That lookup timed out — try again."
+          : err.message
+      );
+    } finally {
+      setManualLoading(false);
+    }
+  }
 
   // ---- Live ARV math over whatever is currently toggled on ----
   const stats = useMemo(() => {
     const subjectSqft = Number(query?.squareFootage) || null;
     if (!subjectSqft) return null;
 
+    // Manually added comps always count. They're hand-picked sale records,
+    // and the INCLUDE_ACTIVE flag is a judgement about asking prices, which
+    // these are not.
     const pool = INCLUDE_ACTIVE_IN_CORE_ARV
-      ? [...includedSold, ...includedActive]
-      : includedSold;
+      ? [...includedSold, ...includedManual, ...includedActive]
+      : [...includedSold, ...includedManual];
     const values = pool
       .map((c) => c.ppsf)
       .filter((v) => v != null)
@@ -290,7 +414,7 @@ function ArvTool() {
       low: values[0],
       high: values[values.length - 1],
     };
-  }, [includedSold, includedActive, query]);
+  }, [includedSold, includedActive, includedManual, query]);
 
   const sold = data?.sold;
   const listingsMeta = data?.listings;
@@ -334,6 +458,7 @@ function ArvTool() {
             value={form.address}
             onChange={onAddressChange}
             placeholder="123 Main St, Atlanta, GA, 30301"
+            required
           />
         </label>
         <div className="form-row">
@@ -453,7 +578,51 @@ function ArvTool() {
             subject={data.subject}
             sold={includedSold}
             active={includedActive}
+            manual={includedManual}
           />
+
+          <h2>Add a comp by address</h2>
+          <div className="card manual-comp-card">
+            <p className="muted">
+              Found a better comparable yourself? Add it here. It goes through
+              the same checks as everything else — the address is normalised
+              against the US Census record, then looked up in RentCast — and
+              then counts toward the ARV like any other comp. Manual comps are
+              marked in purple on the map.
+            </p>
+            <form className="manual-comp-form" onSubmit={onAddManualComp}>
+              <AddressInput
+                value={manualAddress}
+                onChange={setManualAddress}
+                placeholder="456 Oak St, Atlanta, GA, 30303"
+                name="manual-comp-address"
+              />
+              <button type="submit" disabled={manualLoading}>
+                {manualLoading ? "Adding…" : "Add comp"}
+              </button>
+            </form>
+            {manualError && <div className="error inline-error">{manualError}</div>}
+            {!manualError && manualNotice && (
+              <p className="muted manual-notice">{manualNotice}</p>
+            )}
+          </div>
+
+          {manualCompRows.length > 0 && (
+            <>
+              <h2>Manually Added Comps ({manualCompRows.length})</h2>
+              <p className="muted">
+                Added by hand, included in the ARV by default. Uncheck to drop
+                one from the calculation, or remove it entirely.
+              </p>
+              <CompTable
+                kind="manual"
+                rows={manualCompRows}
+                excluded={excluded}
+                onToggle={toggleComp}
+                onRemove={removeManualComp}
+              />
+            </>
+          )}
 
           <h2>
             Sold Comps ({soldComps.length})
@@ -525,6 +694,8 @@ function ArvTool() {
                   {INCLUDE_ACTIVE_IN_CORE_ARV
                     ? `${includedSold.length} sold + ${includedActive.length} active`
                     : `${includedSold.length} sold (active listings excluded by configuration)`}
+                  {includedManual.length > 0 &&
+                    ` + ${includedManual.length} added by hand`}
                   {excludedCount > 0 &&
                     ` · ${excludedCount} comp${
                       excludedCount === 1 ? "" : "s"

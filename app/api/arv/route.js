@@ -1,6 +1,11 @@
 import { geocodeAddress } from "../../lib/geocode.mjs";
+import {
+  milesBetween,
+  rcFetch,
+  rcHeaders,
+  saleHistoryFrom,
+} from "../../lib/rentcast.mjs";
 
-const RENTCAST_BASE = "https://api.rentcast.io/v1";
 const RADIUS_STEPS = [2, 5, 10, 15];
 // Size bands, tightest first. Each widening only kicks in when the tighter
 // band can't produce MIN_COMPS; null means no size filter at all, the last
@@ -9,79 +14,10 @@ const SQFT_BANDS = [0.12, 0.2, null];
 const MIN_COMPS = 3;
 const TARGET_COMPS = 5;
 
-// Distance in miles between two lat/lon points (haversine). /properties and
-// /listings/sale results don't carry a distance field, so we compute it from
-// the subject's coordinates.
-function milesBetween(lat1, lon1, lat2, lon2) {
-  if ([lat1, lon1, lat2, lon2].some((v) => v == null || isNaN(v))) return null;
-  const toRad = (d) => (d * Math.PI) / 180;
-  const R = 3958.8;
-  const dLat = toRad(lat2 - lat1);
-  const dLon = toRad(lon2 - lon1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
-  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-}
-
 function byDistance(a, b) {
   if (a.distance == null) return 1;
   if (b.distance == null) return -1;
   return a.distance - b.distance;
-}
-
-// Raw recorded sale events for a property, newest first. RentCast returns a
-// `history` map keyed by date; we keep only actual sales (not listing events)
-// so the UI can show a price/date trail without interpreting it.
-function saleHistoryFrom(record) {
-  const events = Object.values(record.history || {})
-    .filter((h) => h && h.event === "Sale" && h.price > 0 && h.date)
-    .map((h) => ({ date: h.date, price: h.price }));
-
-  // Some records carry lastSalePrice without a matching history entry.
-  if (record.lastSalePrice > 0 && record.lastSaleDate) {
-    events.push({ date: record.lastSaleDate, price: record.lastSalePrice });
-  }
-
-  const seen = new Set();
-  return events
-    .filter((e) => {
-      const key = String(e.date).slice(0, 10);
-      if (seen.has(key)) return false;
-      seen.add(key);
-      return true;
-    })
-    .sort((a, b) => new Date(b.date) - new Date(a.date))
-    .slice(0, 4);
-}
-
-// No upstream call may hang the route indefinitely — without this a stalled
-// RentCast connection leaves the client spinning forever.
-const RC_TIMEOUT_MS = 15000;
-
-async function rcFetch(path, params, headers, { softFail = false } = {}) {
-  let res;
-  try {
-    res = await fetch(`${RENTCAST_BASE}${path}?${params}`, {
-      headers,
-      cache: "no-store",
-      signal: AbortSignal.timeout(RC_TIMEOUT_MS),
-    });
-  } catch (err) {
-    if (err.name === "TimeoutError" || err.name === "AbortError") {
-      throw new Error(
-        `RentCast ${path} request timed out after ${RC_TIMEOUT_MS / 1000}s.`
-      );
-    }
-    throw err;
-  }
-  // "No records found" is a normal outcome for a sparse market, not an error.
-  if (res.status === 404 && softFail) return null;
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`RentCast ${path} request failed (${res.status}): ${body}`);
-  }
-  return res.json();
 }
 
 export async function GET(request) {
@@ -112,7 +48,7 @@ export async function GET(request) {
   }
 
   const sqftNum = Number(squareFootage);
-  const headers = { "X-Api-Key": apiKey, Accept: "application/json" };
+  const headers = rcHeaders(apiKey);
 
   try {
     // --- Step 0: normalise the address before spending a RentCast call ---

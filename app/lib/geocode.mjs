@@ -41,19 +41,10 @@ export function titleCaseAddress(matched) {
     .join(", ");
 }
 
-/**
- * Geocode a one-line US address.
- *
- * Resolves to one of:
- *   { ok: true,  matchedAddress, latitude, longitude }
- *   { ok: false, reason: "empty" | "no_match" }        -> user's fault, block
- *   { ok: false, reason: "unavailable", detail }       -> our/Census fault,
- *                                                         caller should carry
- *                                                         on with raw input
- */
-export async function geocodeAddress(address) {
-  if (!address || !address.trim()) return { ok: false, reason: "empty" };
-
+// One Census request, shared by the single-address resolver and the
+// typeahead. Returns the raw addressMatches array, or null if the service
+// couldn't be reached or didn't answer with JSON.
+async function censusMatches(address) {
   const params = new URLSearchParams({
     address: address.trim(),
     benchmark: "Public_AR_Current",
@@ -67,24 +58,71 @@ export async function geocodeAddress(address) {
       signal: AbortSignal.timeout(GEOCODE_TIMEOUT_MS),
     });
   } catch (err) {
-    return { ok: false, reason: "unavailable", detail: err.message };
+    return { error: err.message };
   }
-  if (!res.ok) {
-    return { ok: false, reason: "unavailable", detail: `HTTP ${res.status}` };
-  }
+  if (!res.ok) return { error: `HTTP ${res.status}` };
 
   // The Census occasionally answers with an HTML error page.
   let data;
   try {
     data = await res.json();
   } catch {
-    return { ok: false, reason: "unavailable", detail: "non-JSON response" };
+    return { error: "non-JSON response" };
   }
 
   const matches = data?.result?.addressMatches;
-  if (!Array.isArray(matches) || matches.length === 0) {
-    return { ok: false, reason: "no_match" };
+  return { matches: Array.isArray(matches) ? matches : [] };
+}
+
+/**
+ * Address suggestions for the typeahead, straight from the Census.
+ *
+ * These are the highest-value suggestions we can offer because they are the
+ * same source the submitted address is validated against — picking one
+ * guarantees the lookup won't then be rejected as unresolvable.
+ *
+ * Never throws: an unreachable Census yields an empty list and the caller
+ * falls back to whatever other source it has.
+ */
+export async function suggestAddresses(query, limit = 5) {
+  if (!query || query.trim().length < 4) return [];
+
+  const { matches } = await censusMatches(query);
+  if (!matches) return [];
+
+  const seen = new Set();
+  const out = [];
+  for (const m of matches) {
+    const label = titleCaseAddress(m?.matchedAddress);
+    if (!label || seen.has(label)) continue;
+    seen.add(label);
+    out.push({
+      label,
+      source: "census",
+      latitude: Number(m?.coordinates?.y),
+      longitude: Number(m?.coordinates?.x),
+    });
+    if (out.length >= limit) break;
   }
+  return out;
+}
+
+/**
+ * Geocode a one-line US address.
+ *
+ * Resolves to one of:
+ *   { ok: true,  matchedAddress, latitude, longitude }
+ *   { ok: false, reason: "empty" | "no_match" }        -> user's fault, block
+ *   { ok: false, reason: "unavailable", detail }       -> our/Census fault,
+ *                                                         caller should carry
+ *                                                         on with raw input
+ */
+export async function geocodeAddress(address) {
+  if (!address || !address.trim()) return { ok: false, reason: "empty" };
+
+  const { matches, error } = await censusMatches(address);
+  if (error) return { ok: false, reason: "unavailable", detail: error };
+  if (matches.length === 0) return { ok: false, reason: "no_match" };
 
   const top = matches[0];
   const lat = Number(top?.coordinates?.y);
