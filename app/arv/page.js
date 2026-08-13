@@ -48,21 +48,19 @@ function median(sortedValues) {
     : (sortedValues[mid - 1] + sortedValues[mid]) / 2;
 }
 
-// RentCast gives us no photos and no listing URL. A Realtor.com *search* URL
-// built from the address is the reliable stand-in — their detail-page URLs
-// need an internal property ID we don't have, so linking to one would 404.
-function realtorUrl(address) {
-  if (!address) return null;
-  const slug = address
-    .trim()
-    .split(",")
-    .map((part) => part.trim().replace(/\s+/g, "-"))
-    .filter(Boolean)
-    .join("_");
-  if (!slug) return null;
-  return `https://www.realtor.com/realestateandhomes-search/${encodeURIComponent(
-    slug
-  )}`;
+// RentCast gives us no photos and no listing URL, and neither Realtor.com nor
+// Zillow can be linked directly: their detail pages key off an internal listing
+// id that can't be derived from an address. Building their *search* URLs by
+// hand was no better — the path formats are undocumented and address-shaped
+// slugs land on error pages. So hand the address to Google instead and let it
+// find the listing. URLSearchParams does the escaping, which matters for the
+// commas RentCast embeds in street names and for unit numbers like "#4B" that
+// would otherwise be parsed as a URL fragment.
+function addressSearchUrl(address) {
+  const trimmed = (address || "").trim();
+  if (!trimmed) return null;
+  const query = new URLSearchParams({ q: `${trimmed} realtor.com` });
+  return `https://www.google.com/search?${query}`;
 }
 
 // Attach the display key and $/sqft each comp is used by. Keys are namespaced
@@ -99,7 +97,7 @@ function CompTable({ kind, rows, excluded, onToggle, onRemove }) {
         <tbody>
           {rows.map((c) => {
             const off = excluded.has(c.key);
-            const link = realtorUrl(c.formattedAddress);
+            const link = addressSearchUrl(c.formattedAddress);
             const address = c.formattedAddress || "—";
             // Only worth surfacing when there's more than one event — a
             // single sale is already shown in the Sold Price column.
@@ -123,8 +121,9 @@ function CompTable({ kind, rows, excluded, onToggle, onRemove }) {
                       href={link}
                       target="_blank"
                       rel="noopener noreferrer"
+                      aria-label={`Find ${address} on Realtor.com (opens a Google search in a new tab)`}
                     >
-                      View on Realtor.com →
+                      Find on Realtor.com →
                     </a>
                   )}
                   {onRemove && (
