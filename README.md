@@ -2,7 +2,7 @@ Main Street Offer — ARV Lookup Tool
 
 A standalone ARV (After-Repair Value) estimation tool built to slot into Main Street Offer's existing internal deal-analysis chain. Automates a manual comp-pulling process that currently takes an employee ~10 minutes per property, plus ~30 minutes of owner review.
 
-Live demo: deployed via Vercel (see repo) Repo: github.com/babacaca123/mainstreetoffer-demo
+Live demo: deployed via Vercel 
 
 What this fits into
 
